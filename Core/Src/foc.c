@@ -38,6 +38,9 @@ static uint8_t  s_rx_len = 0U;
 static uint8_t  s_rx_line_ready = 0U;
 static uint32_t s_rx_last_ms = 0U;
 static uint32_t s_last_telemetry_ms = 0U;
+static uint32_t s_elec_cycles_per_rev = 1U;
+
+static void foc_init_fail(const char *step);
 
 /* ============================================================================
  *  インライン補助関数（20 kHz ISR 内で高速に実行）
@@ -58,15 +61,37 @@ static inline float wrap_pi(float angle)
     return angle;
 }
 
+static inline void foc_mechanical_to_electrical_sincos(float sin_m, float cos_m,
+                                                        float *sin_e, float *cos_e)
+{
+    float sin_h = 0.0f;
+    float cos_h = 1.0f;
+
+    for (uint32_t i = 0U; i < s_elec_cycles_per_rev; i++) {
+        float next_sin = sin_h * cos_m + cos_h * sin_m;
+        float next_cos = cos_h * cos_m - sin_h * sin_m;
+        sin_h = next_sin;
+        cos_h = next_cos;
+    }
+
+    *sin_e = sin_h;
+    *cos_e = cos_h;
+}
+
 /* g_foc_params から ISR 用の事前計算係数を更新する */
 static void foc_refresh_derived_params(void)
 {
     float vbus = g_foc_params.vbus_v;
     float dmax = clampf(g_foc_params.duty_max, 0.55f, 0.98f);
     float sens = g_foc_params.curr_sens_v_per_a;
+    float elec_cycles = g_foc_params.elec_cycles_per_rev;
 
     if (vbus < 1.0f) vbus = 1.0f;
     if (sens < 1e-4f) sens = 0.044f;
+    if (!(elec_cycles >= 1.0f && elec_cycles <= 32.0f) ||
+        elec_cycles != (float)(uint32_t)elec_cycles) {
+        foc_init_fail("angle cycles");
+    }
 
     g_foc.curr_a_per_count = (g_foc_params.adc_vref_v / FOC_ADC_FULL_SCALE) / sens;
     g_foc.inv_vbus         = 1.0f / vbus;
@@ -74,6 +99,7 @@ static void foc_refresh_derived_params(void)
     g_foc.duty_min         = 1.0f - dmax;
     /* Dutyクランプ時の線形SVPWM最大相電圧振幅 */
     g_foc.v_max            = (vbus * INV_SQRT3_F) * (2.0f * dmax - 1.0f);
+    s_elec_cycles_per_rev  = (uint32_t)elec_cycles;
 }
 
 /**
@@ -186,8 +212,11 @@ static inline void foc_update_elec_sincos(void)
         c = 1.0f;
     }
 
-    /* 回転方向の符号をsin成分へ適用（θ -> sensor_dir * θ） */
+    /* 回転方向を補正して、ロータ機械角から電気角へ変換 */
     s *= g_foc.sensor_dir;
+    float sin_m = s;
+    float cos_m = c;
+    foc_mechanical_to_electrical_sincos(sin_m, cos_m, &s, &c);
 
     /* 電気角オフセット θ_offset を差し引く加法定理:
      *   sin(θ - off) = s * cos(off) - c * sin(off)
@@ -584,8 +613,9 @@ void FOC_ISR(void)
         g_foc.sweep_sin_filt += 0.05f * ((float)raw_sin - g_foc.sweep_sin_filt);
         g_foc.sweep_cos_filt += 0.05f * ((float)raw_cos - g_foc.sweep_cos_filt);
 
-        /* 最初の 1/4 周はロータ追従待ちとしてスキップ */
-        if (angle > HALF_PI_F) {
+        float cycles_per_rev = (float)s_elec_cycles_per_rev;
+        /* 最初の 1/4 機械周はロータ追従待ちとしてスキップ */
+        if (angle > cycles_per_rev * HALF_PI_F) {
             float fs = g_foc.sweep_sin_filt;
             float fc = g_foc.sweep_cos_filt;
             if (fs < g_foc.sin_min) g_foc.sin_min = fs;
@@ -593,12 +623,14 @@ void FOC_ISR(void)
             if (fc < g_foc.cos_min) g_foc.cos_min = fc;
             if (fc > g_foc.cos_max) g_foc.cos_max = fc;
 
-            /* π/2 離れた2点の生値を記録し、あとで正規化中心を使って方向判定する */
-            if (g_foc.sweep_quarter_captured == 0U && angle >= PI_F) {
+            /* 90度機械角離れた2点でセンサの回転方向を判定する */
+            if (g_foc.sweep_quarter_captured == 0U &&
+                angle >= cycles_per_rev * PI_F) {
                 g_foc.sweep_sin_1 = fs;
                 g_foc.sweep_cos_1 = fc;
                 g_foc.sweep_quarter_captured = 1U;
-            } else if (g_foc.sweep_quarter_captured == 1U && angle >= (PI_F + HALF_PI_F)) {
+            } else if (g_foc.sweep_quarter_captured == 1U &&
+                       angle >= cycles_per_rev * (PI_F + HALF_PI_F)) {
                 g_foc.sweep_sin_2 = fs;
                 g_foc.sweep_cos_2 = fc;
                 g_foc.sweep_quarter_captured = 2U;
@@ -654,8 +686,12 @@ void FOC_ISR(void)
                 s *= inv_n;
                 c *= inv_n;
             }
-            g_foc.align_sum_sin += s * g_foc.sensor_dir;
-            g_foc.align_sum_cos += c;
+            s *= g_foc.sensor_dir;
+            float sin_e;
+            float cos_e;
+            foc_mechanical_to_electrical_sincos(s, c, &sin_e, &cos_e);
+            g_foc.align_sum_sin += sin_e;
+            g_foc.align_sum_cos += cos_e;
         }
 
         if (cnt + 1U >= hold_ticks) {
@@ -663,6 +699,9 @@ void FOC_ISR(void)
             g_foc.theta_offset = off;
             g_foc.sin_offset   = sinf(off);
             g_foc.cos_offset   = cosf(off);
+            g_foc.prev_sin_e   = 0.0f;
+            g_foc.prev_cos_e   = 1.0f;
+            g_foc.omega_e      = 0.0f;
 
             foc_reset_pi();
             foc_set_zero_voltage();

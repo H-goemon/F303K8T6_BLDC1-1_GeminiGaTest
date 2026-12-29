@@ -24,7 +24,7 @@ volatile foc_params_t g_foc_params = {
     /* --- モータ定数 (DJI M2006 P36 参考値) --- */
     .motor_r_ohm           = 0.461f,      /* 相抵抗 [Ω] */
     .motor_l_h             = 64.22e-6f,   /* 相インダクタンス [H] */
-    .elec_cycles_per_rev   = 1.0f,        /* 360度回転 = 電気角1周期 */
+    .elec_cycles_per_rev   = 7.0f,        /* M2006: ロータ機械角1回転あたり電気角7周期 */
 
     /* --- 電流制御・制限 (初期値: 帯域 500 Hz 相当の極零相殺) --- */
     /*   Kp = L * 2π * 500 ≈ 0.2018 [V/A]                                    */
@@ -48,7 +48,7 @@ volatile foc_params_t g_foc_params = {
 
     .align_voltage_v       = 1.5f,        /* 位置合わせ・スイープ電圧 [V] (約 2.2 A) */
     .sweep_speed_rad_s     = 3.14159265f, /* スイープ速度 0.5 電気周/秒 [rad/s] */
-    .sweep_elec_rev        = 1.5f,        /* スイープ回転数 1.5 電気周 (約 3.0 s) */
+    .sweep_elec_rev        = 10.5f,       /* 1.5機械周 = 10.5電気周 (約 21 s) */
     .align_hold_ticks      = 10000U,      /* 電気角0度保持時間 0.5 s (@ 20 kHz) */
     .align_avg_samples     = 1024U,       /* 終端 約 51 ms の sin/cos を平均化 */
     .angle_min_amp_cnt     = 200.0f,      /* sin/cos最小片振幅 [ADC count] */

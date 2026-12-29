@@ -31,7 +31,7 @@ typedef struct {
     /* --- モータ定数 (DJI M2006 P36 参考値) --- */
     float    motor_r_ohm;           /* 相抵抗 [Ω] */
     float    motor_l_h;             /* 相インダクタンス [H] */
-    float    elec_cycles_per_rev;   /* 角度センサ1回転あたりの電気角周期数 */
+    float    elec_cycles_per_rev;   /* センサ機械角1回転あたりの電気角周期数（極対数） */
 
     /* --- 電流制御・制限 --- */
     float    kp;                    /* 電流PI制御 比例ゲイン [V/A] */
