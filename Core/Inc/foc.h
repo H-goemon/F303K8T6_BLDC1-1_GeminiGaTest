@@ -54,7 +54,7 @@ typedef enum {
     FOC_STATE_IDLE = 0,          /* 停止（全相 50% Duty / 0 V 出力） */
     FOC_STATE_CALIB_CURRENT,     /* 電流センサのゼロ点オフセット計測中 */
     FOC_STATE_CALIB_ANGLE_SWEEP, /* sin/cos の最小・最大値と回転方向の計測中 */
-    FOC_STATE_CALIB_ALIGN_ZERO,  /* 電気角0度の原点合わせ中 */
+    FOC_STATE_CALIB_OFFSET,      /* 電気角原点の計測中（正転・逆転 各1機械周） */
     FOC_STATE_CURRENT_CTRL,      /* クローズドループ電流制御運転中 */
     FOC_STATE_FAULT              /* 異常停止（ラッチ） */
 } foc_state_t;
@@ -63,12 +63,22 @@ typedef enum {
     FOC_FAULT_NONE          = 0U,
     FOC_FAULT_OVERCURRENT   = (1U << 0), /* 瞬間過電流検出 */
     FOC_FAULT_CURR_OFFSET   = (1U << 1), /* 電流センサゼロ点異常 */
-    FOC_FAULT_ANGLE_RANGE   = (1U << 2)  /* 角度センサ信号振幅不足 */
+    FOC_FAULT_ANGLE_RANGE   = (1U << 2), /* 角度センサ信号振幅不足 */
+    FOC_FAULT_ANGLE_MISMATCH = (1U << 3), /* センサ角が指令に追従しない（極対数設定違い・脱調・結線） */
+    FOC_FAULT_ANGLE_LOST    = (1U << 4)  /* 運転中に角度センサ信号が消失（断線・短絡） */
 } foc_fault_t;
+
+/* 電流指令をどこから受け取るか */
+typedef enum {
+    FOC_CMD_SRC_CAN = 0,    /* CAN（起動時の既定値） */
+    FOC_CMD_SRC_UART        /* UARTデバッグ（i / s で切り替わり、r でCANへ戻る） */
+} foc_cmd_src_t;
 
 typedef struct {
     /* 動作状態・異常フラグ */
     foc_state_t state;
+    foc_cmd_src_t cmd_source; /* 電流指令の受け取り元 */
+    uint8_t     calibrated;  /* 1: 電流・角度キャリブレーション完了（閉ループ運転可） */
     uint32_t    fault_flags;
     uint32_t    isr_count;
 
@@ -104,6 +114,12 @@ typedef struct {
     float theta_offset;      /* 電気角ゼロ点オフセット [rad] */
     float sin_offset;        /* sinf(theta_offset) */
     float cos_offset;        /* cosf(theta_offset) */
+    float angle_norm_sq;     /* 正規化後の振幅の2乗（正常なら約1、断線検出用） */
+    uint32_t angle_lost_ticks; /* 振幅異常の継続回数 */
+    float sin_m;             /* ロータ機械角の sin（回転方向補正済み。CANの角度返信に使用） */
+    float cos_m;             /* ロータ機械角の cos */
+    float sin_s;             /* 原点補正前の sin(電気角) */
+    float cos_s;             /* 原点補正前の cos(電気角) */
     float sin_e;             /* 正規化・補正済み sin(電気角) */
     float cos_e;             /* 正規化・補正済み cos(電気角) */
     float prev_sin_e;        /* 1周期前の sin(電気角)（速度推定用） */
@@ -143,8 +159,16 @@ typedef struct {
     float    ol_angle_rad;
     float    sweep_sin_filt;
     float    sweep_cos_filt;
-    float    align_sum_sin;
-    float    align_sum_cos;
+    uint8_t  cal_phase;         /* 原点計測の段階（0:正転 1:折り返し 2:逆転） */
+    float    cal_travel_rad;    /* 段階内で進めた電気角 [rad] */
+    float    offset_sum_sin;
+    float    offset_sum_cos;
+    float    offset_fwd_sin;    /* 正転時の原点（単位ベクトル） */
+    float    offset_fwd_cos;
+    float    offset_bwd_sin;    /* 逆転時の原点（単位ベクトル） */
+    float    offset_bwd_cos;
+    float    coherence_fwd;     /* センサ角と指令角の一致度 [0..1] */
+    float    coherence_bwd;
     float    sweep_sin_1;
     float    sweep_cos_1;
     float    sweep_sin_2;
@@ -164,6 +188,7 @@ typedef struct {
     /* 実行負荷計測（DWTサイクルカウンタ） */
     uint32_t    isr_cycles;
     uint32_t    isr_cycles_max;
+    uint32_t    pwm_late_count;  /* PWM更新が谷(CNT=0)に間に合わなかった回数 */
 } foc_t;
 
 /* デバッガの Live Expressions から観測可能なFOC状態変数 */
@@ -184,6 +209,17 @@ void FOC_Init(void);
   * @brief  20 kHz FOC制御割り込み本体（ADC1_2_IRQHandler から直接呼ぶ）
   */
 void FOC_ISR(void);
+
+/**
+  * @brief  USART2 受信割り込み本体（USART2_IRQHandler から直接呼ぶ）
+  */
+void FOC_UART_ISR(void);
+
+/**
+  * @brief  PWMを即座に 0 V 出力（全相ローサイドON）へ固定する
+  *         Error_Handler / HardFault など、CPUが停止する直前に呼ぶ
+  */
+void FOC_OutputsSafeOff(void);
 
 /**
   * @brief  バックグラウンド処理（UART運転/停止コマンド受信と状態ログ出力）
@@ -207,7 +243,7 @@ void FOC_StartCalibration(void);
 void FOC_Stop(void);
 
 /**
-  * @brief  クローズドループ電流制御を開始する（Fault中は移行しない）
+  * @brief  クローズドループ電流制御を開始する（Fault中・未キャリブレーション時は移行しない）
   */
 void FOC_EnableCurrentControl(void);
 

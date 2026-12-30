@@ -47,7 +47,12 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user sources here
     Core/Src/foc.c
     Core/Src/foc_params.c
+    Core/Src/can_c610.c
 )
+
+# 20 kHz の電流制御ISRは PWM の山から谷まで（約24 us）に終える必要があるため、
+# Debug ビルド(-O0)でも foc.c だけは最適化する
+set_source_files_properties(Core/Src/foc.c PROPERTIES COMPILE_OPTIONS "-O2")
 
 # Add include paths
 target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
