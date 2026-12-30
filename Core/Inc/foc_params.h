@@ -56,6 +56,11 @@ typedef struct {
     float    angle_min_coherence;   /* センサ角と指令角の一致度 下限 [0..1] */
     float    angle_min_amp_cnt;     /* sin/cos最小許容振幅(片側) [ADC count] */
 
+    /* --- CAN通信（RoboMaster C610 互換） --- */
+    uint8_t  can_esc_id;            /* ESC ID (1〜8)。起動時に1回だけ読み込む */
+    uint8_t  can_invert;            /* 1: CANの指令・角度・回転数・電流の正方向をまとめて反転 */
+    uint32_t can_cmd_timeout_ms;    /* 指令がこの時間を超えて途切れたら 0 A にする [ms] */
+
     /* --- 動作モード設定 --- */
     uint8_t  auto_start_ctrl;       /* 1: キャリブレーション完了後に自動でRUN(Iq=0)へ遷移 */
     uint32_t telemetry_period_ms;   /* UARTテレメトリ出力周期 [ms] (0で出力停止) */

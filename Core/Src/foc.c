@@ -8,6 +8,7 @@
   */
 
 #include "foc.h"
+#include "can_c610.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -234,6 +235,8 @@ static inline void foc_update_elec_sincos(void)
     s *= g_foc.sensor_dir;
     float sin_m = s;
     float cos_m = c;
+    g_foc.sin_m = sin_m;
+    g_foc.cos_m = cos_m;
     foc_mechanical_to_electrical_sincos(sin_m, cos_m, &s, &c);
     g_foc.sin_s = s;    /* オフセット補正前（原点キャリブレーションで使用） */
     g_foc.cos_s = c;
@@ -384,7 +387,7 @@ static void foc_configure_peripherals(void)
     }
 
     /* ------------------------------------------------------------------------
-     * TIM1_CH4 内部ADCトリガ設定（GPIOピンには出力しないため PA11 は未使用のまま）
+     * TIM1_CH4 内部ADCトリガ設定（GPIOピンには出力しない。PA11 は CAN_RX として使用）
      * PWM Mode 2: カウントアップ時に CCR4 を通過する瞬間に LOW->HIGH となり、
      * 変換区間が PWMオフ区間の中央（CNT == ARR）に来る。
      * ------------------------------------------------------------------------ */
@@ -439,6 +442,10 @@ static void foc_configure_peripherals(void)
 /* USART2 受信割り込みを有効化する。電流制御ISR(優先度0)より低い優先度にすること */
 static void foc_configure_uart_rx(void)
 {
+    /* UARTの指令はCANより優先されるため、未接続のRX(PA15)が浮いてノイズを
+     * コマンドと誤認しないようプルアップする（CubeMXの設定はプルなし） */
+    MODIFY_REG(GPIOA->PUPDR, GPIO_PUPDR_PUPDR15, GPIO_PUPDR_PUPDR15_0);
+
     USART2->ICR = (USART_ICR_ORECF | USART_ICR_FECF | USART_ICR_NCF | USART_ICR_PECF);
     USART2->RQR = USART_RQR_RXFRQ;
     USART2->CR1 |= USART_CR1_RXNEIE;
@@ -1012,6 +1019,8 @@ static void print_ng_state(void)
   *           i <A> : 指定電流[A]で回す（例: "i 2", "i -2", "i 0"）
   *           s     : 止める（IDLE・全相50% Duty）。異常ラッチも解除する
   *           c     : 再キャリブレーション（IDLE / FAULT のときのみ）
+  *           r     : CANの指令に戻す
+  *         i と s を受け付けた後は、r を送るまでCANの指令では動かない
   */
 static void process_cli_line(char *line)
 {
@@ -1030,10 +1039,14 @@ static void process_cli_line(char *line)
             uart_print("NG: i <A>\r\n");
             break;
         }
+        /* 先にUARTへ切り替え、CAN受信割り込みに指令を上書きされないようにする */
+        foc_cmd_src_t prev_source = g_foc.cmd_source;
+        g_foc.cmd_source = FOC_CMD_SRC_UART;
         if (g_foc.state == FOC_STATE_IDLE) {
             FOC_EnableCurrentControl();
         }
         if (g_foc.state != FOC_STATE_CURRENT_CTRL) {
+            g_foc.cmd_source = prev_source;
             print_ng_state();
             break;
         }
@@ -1044,8 +1057,25 @@ static void process_cli_line(char *line)
     }
     case 's':
     case 'S':
+        g_foc.cmd_source = FOC_CMD_SRC_UART;
         FOC_Stop();
-        uart_print("OK STOP\r\n");
+        uart_print("OK STOP (r: CAN)\r\n");
+        break;
+
+    case 'r':
+    case 'R':
+        /* 次のCAN指令が届くまでは 0 A。異常中は先に s で解除が必要 */
+        FOC_SetCurrentRef(0.0f, 0.0f);
+        if (g_foc.state == FOC_STATE_IDLE) {
+            FOC_EnableCurrentControl();
+        }
+        if (g_foc.state != FOC_STATE_CURRENT_CTRL) {
+            print_ng_state();
+            break;
+        }
+        g_can_c610.id_conflict = 0U;
+        g_foc.cmd_source = FOC_CMD_SRC_CAN;
+        uart_print("OK CAN\r\n");
         break;
 
     case 'c':
@@ -1059,7 +1089,7 @@ static void process_cli_line(char *line)
         break;
 
     default:
-        uart_print("Cmd: i <A> | s | c\r\n");
+        uart_print("Cmd: i <A> | s | c | r\r\n");
         break;
     }
 }
@@ -1151,13 +1181,21 @@ void FOC_BackgroundTask(void)
             static uint32_t s_prev_tick_ms = 0U;
             uint32_t dt_ms = now - s_prev_tick_ms;
             uint32_t isr_hz = (dt_ms > 0U) ? ((g_foc.isr_count - s_prev_isr_cnt) * 1000U / dt_ms) : 0U;
+            static uint32_t s_prev_can_rx = 0U;
+            static uint32_t s_prev_can_tx = 0U;
+            uint32_t can_rx = g_can_c610.rx_count;
+            uint32_t can_tx = g_can_c610.tx_count;
+            uint32_t can_rx_hz = (dt_ms > 0U) ? ((can_rx - s_prev_can_rx) * 1000U / dt_ms) : 0U;
+            uint32_t can_tx_hz = (dt_ms > 0U) ? ((can_tx - s_prev_can_tx) * 1000U / dt_ms) : 0U;
+            s_prev_can_rx = can_rx;
+            s_prev_can_tx = can_tx;
             s_prev_isr_cnt = g_foc.isr_count;
             s_prev_tick_ms = now;
             uint32_t isr_us = g_foc.isr_cycles / 60U;
 
             int deg = (int)(g_foc.theta_e * (180.0f / PI_F));
             snprintf(msg, sizeof(msg),
-                     "[%s] Iq=%ld/%ld Id=%ld/%ld Vq=%ld Vd=%ld w=%ld ang=%d us=%lu hz=%lu late=%lu\r\n",
+                     "[%s] Iq=%ld/%ld Id=%ld/%ld Vq=%ld Vd=%ld w=%ld ang=%d us=%lu hz=%lu late=%lu src=%s can=%s rx=%lu tx=%lu\r\n",
                      state_name(g_foc.state),
                      (long)(g_foc.iq * 1000.0f), (long)(g_foc.iq_ref * 1000.0f),
                      (long)(g_foc.id * 1000.0f), (long)(g_foc.id_ref * 1000.0f),
@@ -1167,7 +1205,11 @@ void FOC_BackgroundTask(void)
                      deg,
                      (unsigned long)isr_us,
                      (unsigned long)isr_hz,
-                     (unsigned long)g_foc.pwm_late_count);
+                     (unsigned long)g_foc.pwm_late_count,
+                     (g_foc.cmd_source == FOC_CMD_SRC_CAN) ? "CAN" : "UART",
+                     CAN_C610_StatusName(),
+                     (unsigned long)can_rx_hz,
+                     (unsigned long)can_tx_hz);
         }
         uart_print(msg);
     }

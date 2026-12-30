@@ -58,6 +58,11 @@ volatile foc_params_t g_foc_params = {
     .angle_min_coherence   = 0.7f,        /* 一致度の下限（正常なら 0.9 以上） */
     .angle_min_amp_cnt     = 200.0f,      /* sin/cos最小片振幅 [ADC count] */
 
+    /* --- CAN通信（RoboMaster C610 互換。仕様は can_c610.h） --- */
+    .can_esc_id            = 1U,          /* ESC ID (1〜8)。同じバスのモータと重複させないこと */
+    .can_invert            = 0U,          /* 純正C610と回転方向が逆なら 1 にする */
+    .can_cmd_timeout_ms    = 100U,        /* 指令が途切れて 0 A にするまでの時間 [ms] */
+
     /* --- 動作モード設定 --- */
     .auto_start_ctrl       = 1U,          /* キャリブレーション後、自動でRUN(Iq=0)へ */
     .telemetry_period_ms   = 100U         /* UART状態表示周期 [ms] (0で停止) */

@@ -47,6 +47,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user sources here
     Core/Src/foc.c
     Core/Src/foc_params.c
+    Core/Src/can_c610.c
 )
 
 # 20 kHz の電流制御ISRは PWM の山から谷まで（約24 us）に終える必要があるため、

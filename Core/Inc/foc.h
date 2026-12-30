@@ -68,9 +68,16 @@ typedef enum {
     FOC_FAULT_ANGLE_LOST    = (1U << 4)  /* 運転中に角度センサ信号が消失（断線・短絡） */
 } foc_fault_t;
 
+/* 電流指令をどこから受け取るか */
+typedef enum {
+    FOC_CMD_SRC_CAN = 0,    /* CAN（起動時の既定値） */
+    FOC_CMD_SRC_UART        /* UARTデバッグ（i / s で切り替わり、r でCANへ戻る） */
+} foc_cmd_src_t;
+
 typedef struct {
     /* 動作状態・異常フラグ */
     foc_state_t state;
+    foc_cmd_src_t cmd_source; /* 電流指令の受け取り元 */
     uint8_t     calibrated;  /* 1: 電流・角度キャリブレーション完了（閉ループ運転可） */
     uint32_t    fault_flags;
     uint32_t    isr_count;
@@ -109,6 +116,8 @@ typedef struct {
     float cos_offset;        /* cosf(theta_offset) */
     float angle_norm_sq;     /* 正規化後の振幅の2乗（正常なら約1、断線検出用） */
     uint32_t angle_lost_ticks; /* 振幅異常の継続回数 */
+    float sin_m;             /* ロータ機械角の sin（回転方向補正済み。CANの角度返信に使用） */
+    float cos_m;             /* ロータ機械角の cos */
     float sin_s;             /* 原点補正前の sin(電気角) */
     float cos_s;             /* 原点補正前の cos(電気角) */
     float sin_e;             /* 正規化・補正済み sin(電気角) */
