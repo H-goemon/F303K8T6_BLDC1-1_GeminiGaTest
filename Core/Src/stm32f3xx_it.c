@@ -70,7 +70,7 @@
 void NMI_Handler(void)
 {
   /* USER CODE BEGIN NonMaskableInt_IRQn 0 */
-
+  FOC_OutputsSafeOff();
   /* USER CODE END NonMaskableInt_IRQn 0 */
   /* USER CODE BEGIN NonMaskableInt_IRQn 1 */
    while (1)
@@ -85,7 +85,7 @@ void NMI_Handler(void)
 void HardFault_Handler(void)
 {
   /* USER CODE BEGIN HardFault_IRQn 0 */
-
+  FOC_OutputsSafeOff();
   /* USER CODE END HardFault_IRQn 0 */
   while (1)
   {
@@ -100,7 +100,7 @@ void HardFault_Handler(void)
 void MemManage_Handler(void)
 {
   /* USER CODE BEGIN MemoryManagement_IRQn 0 */
-
+  FOC_OutputsSafeOff();
   /* USER CODE END MemoryManagement_IRQn 0 */
   while (1)
   {
@@ -115,7 +115,7 @@ void MemManage_Handler(void)
 void BusFault_Handler(void)
 {
   /* USER CODE BEGIN BusFault_IRQn 0 */
-
+  FOC_OutputsSafeOff();
   /* USER CODE END BusFault_IRQn 0 */
   while (1)
   {
@@ -130,7 +130,7 @@ void BusFault_Handler(void)
 void UsageFault_Handler(void)
 {
   /* USER CODE BEGIN UsageFault_IRQn 0 */
-
+  FOC_OutputsSafeOff();
   /* USER CODE END UsageFault_IRQn 0 */
   while (1)
   {
@@ -208,5 +208,14 @@ void SysTick_Handler(void)
 void ADC1_2_IRQHandler(void)
 {
   FOC_ISR();
+}
+
+/**
+  * @brief USART2 割り込みハンドラ（コマンド受信）
+  *        ※ ADC1_2_IRQn と同じ理由で、CubeMX側の USART2_IRQn は無効のままにすること。
+  */
+void USART2_IRQHandler(void)
+{
+  FOC_UART_ISR();
 }
 /* USER CODE END 1 */

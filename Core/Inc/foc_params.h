@@ -38,7 +38,7 @@ typedef struct {
     float    ki;                    /* 電流PI制御 積分ゲイン [V/(A・s)] */
     float    current_limit_a;       /* 指令電流の上限 [A] (連続定格保護) */
     float    overcurrent_trip_a;    /* 過電流トリップ閾値 [A] (瞬間保護) */
-    float    angle_delay_comp_s;    /* 角度遅延補償時間 [s] (PWM遅れ 1.5*Ts=75us + センサ遅延) */
+    float    angle_delay_comp_s;    /* 角度遅延補償時間 [s] (PWM遅れ 1.0*Ts=50us + センサ遅延) */
 
     /* --- PWM・SVPWM --- */
     float    duty_max;              /* 最大Duty比 (最小Duty比は 1.0 - duty_max) */
@@ -52,8 +52,8 @@ typedef struct {
     float    align_voltage_v;       /* キャリブレーション時の印加電圧 [V] */
     float    sweep_speed_rad_s;     /* 角度スイープ時の電気角速度 [rad/s] */
     float    sweep_elec_rev;        /* 角度スイープ時の電気角回転数 [周] */
-    uint32_t align_hold_ticks;      /* 電気角0度ホールド時間 [20kHz tick] */
-    uint32_t align_avg_samples;     /* 電気角0度平均化サンプル数 */
+    float    offset_turn_elec_rev;  /* 原点計測で正転→逆転に折り返す際の読み捨て量 [電気周] */
+    float    angle_min_coherence;   /* センサ角と指令角の一致度 下限 [0..1] */
     float    angle_min_amp_cnt;     /* sin/cos最小許容振幅(片側) [ADC count] */
 
     /* --- 動作モード設定 --- */

@@ -33,12 +33,25 @@ volatile foc_t g_foc;
 /* UART CLI 状態（バックグラウンド処理専用） */
 #define UART_RX_BUF_SIZE    32
 #define UART_CMD_TIMEOUT_MS 80U     /* 改行なし送信でも確定させる無通信待ち時間 [ms] */
+#define UART_RING_SIZE      64U     /* 受信リングバッファ長（2のべき乗） */
 static char     s_rx_buf[UART_RX_BUF_SIZE];
 static uint8_t  s_rx_len = 0U;
 static uint8_t  s_rx_line_ready = 0U;
+static uint8_t  s_rx_line_bad = 0U;     /* 受信エラーを含む行（実行せず破棄する） */
 static uint32_t s_rx_last_ms = 0U;
+
+/* USART2受信割り込み -> バックグラウンド の受け渡し（書き込み: ISR / 読み出し: BG） */
+static volatile uint8_t  s_ring[UART_RING_SIZE];
+static volatile uint32_t s_ring_head = 0U;
+static volatile uint32_t s_ring_tail = 0U;
+static volatile uint8_t  s_ring_error = 0U;
 static uint32_t s_last_telemetry_ms = 0U;
 static uint32_t s_elec_cycles_per_rev = 1U;
+
+/* 運転中の角度センサ断線検出: 正規化振幅が 0.5〜1.5 倍を外れた状態が 1 ms 続いたら異常 */
+#define ANGLE_NORM_SQ_MIN   (0.25f)
+#define ANGLE_NORM_SQ_MAX   (2.25f)
+#define ANGLE_LOST_TICKS    (20U)
 
 static void foc_init_fail(const char *step);
 
@@ -124,9 +137,13 @@ static inline void foc_apply_duty(float du, float dv, float dw)
     uint32_t ccr_v = (uint32_t)(dv * arr_plus_1);
     uint32_t ccr_w = (uint32_t)(dw * arr_plus_1);
 
+    /* 書き込み途中に更新イベントが来ると新旧のDutyが混ざった電圧が1周期出てしまうため、
+     * 3相分を書き終えるまでプリロード転送を止める */
+    TIM1->CR1 |= TIM_CR1_UDIS;
     TIM1->CCR1 = ccr_w;  /* W-Hi (PA8)  */
     TIM1->CCR2 = ccr_v;  /* V-Hi (PA9)  */
     TIM1->CCR3 = ccr_u;  /* U-Hi (PA10) */
+    TIM1->CR1 &= ~TIM_CR1_UDIS;
 }
 
 /**
@@ -203,6 +220,7 @@ static inline void foc_update_elec_sincos(void)
     float c = ((float)g_foc.raw_cos - g_foc.cos_mid) * g_foc.cos_inv_amp;
 
     float norm_sq = s * s + c * c;
+    g_foc.angle_norm_sq = norm_sq;
     if (norm_sq > 1e-6f) {
         float inv_norm = 1.0f / sqrtf(norm_sq);
         s *= inv_norm;
@@ -217,6 +235,8 @@ static inline void foc_update_elec_sincos(void)
     float sin_m = s;
     float cos_m = c;
     foc_mechanical_to_electrical_sincos(sin_m, cos_m, &s, &c);
+    g_foc.sin_s = s;    /* オフセット補正前（原点キャリブレーションで使用） */
+    g_foc.cos_s = c;
 
     /* 電気角オフセット θ_offset を差し引く加法定理:
      *   sin(θ - off) = s * cos(off) - c * sin(off)
@@ -224,11 +244,19 @@ static inline void foc_update_elec_sincos(void)
     float sin_e = s * g_foc.cos_offset - c * g_foc.sin_offset;
     float cos_e = c * g_foc.cos_offset + s * g_foc.sin_offset;
 
-    /* 外積から1制御周期あたりの回転角 Δθ を推定（atan2不要・折り返しなし） */
+    /* 1制御周期あたりの回転角 Δθ を推定する。
+     * M2006 は電気角 3 kHz 以上（Δθ ≈ 1 rad）まで回るため sinΔθ ≈ Δθ では2割近く
+     * 小さく出る。半角公式 tan(Δθ/2) = sinΔθ / (1 + cosΔθ) から求める。
+     * 90度/周期を超える変化は回転ではなくノイズとみなして無視する。 */
     float d_sin = sin_e * g_foc.prev_cos_e - cos_e * g_foc.prev_sin_e;
-    float omega_raw = d_sin * FOC_PWM_FREQ_HZ;
-    /* 1次LPFで速度推定値を平滑化（カットオフ 約64 Hz @ 20 kHz） */
-    g_foc.omega_e += 0.02f * (omega_raw - g_foc.omega_e);
+    float d_cos = cos_e * g_foc.prev_cos_e + sin_e * g_foc.prev_sin_e;
+    if (d_cos > 0.0f) {
+        float t  = d_sin / (1.0f + d_cos);
+        float t2 = t * t;
+        float d_theta = 2.0f * t * (1.0f - t2 * (0.33333333f - t2 * 0.2f));
+        /* 1次LPFで速度推定値を平滑化（カットオフ 約64 Hz @ 20 kHz） */
+        g_foc.omega_e += 0.02f * (d_theta * FOC_PWM_FREQ_HZ - g_foc.omega_e);
+    }
 
     g_foc.prev_sin_e = sin_e;
     g_foc.prev_cos_e = cos_e;
@@ -269,6 +297,9 @@ static void uart_print(const char *msg);
 static void foc_init_fail(const char *step)
 {
     char buf[64];
+    /* 停止前にPWMを0 Vへ（ISRがDutyを上書きしないよう割り込みも止める） */
+    __disable_irq();
+    FOC_OutputsSafeOff();
     snprintf(buf, sizeof(buf), "FOC ERR: %s\r\n", step);
     uart_print(buf);
     Error_Handler();
@@ -368,8 +399,15 @@ static void foc_configure_peripherals(void)
         foc_init_fail("TIM1 CH4");
     }
 
-    /* PWM開始前に安全な 50% Duty（0 V 出力）をセット */
+    /* PWM開始前に安全な 50% Duty（0 V 出力）をセットし、更新イベントで即座に反映する
+     * （しないと最初の半周期は MX_TIM1_Init の W=50% / U,V=0% のまま電圧が出る） */
     foc_set_zero_voltage();
+    TIM1->EGR = TIM_EGR_UG;
+
+    /* デバッガでCPUを止めた瞬間のDutyが出続けてモータに直流が流れるのを防ぐ:
+     * コア停止中は TIM1 も止め、出力を LOW（全相ローサイドON = 0 V）に固定する */
+    __HAL_DBGMCU_FREEZE_TIM1();
+    TIM1->BDTR |= TIM_BDTR_OSSI;
 
     /* ADC1（割り込みなし）と ADC2（JEOSのみ割り込み）をハードウェアトリガ待機状態へ */
     if (HAL_ADCEx_InjectedStart(&hadc1) != HAL_OK) {
@@ -390,10 +428,22 @@ static void foc_configure_peripherals(void)
     NVIC_EnableIRQ(ADC1_2_IRQn);
 
     /* TIM1 PWM（CH1〜CH3）と内部トリガ（CH4）を開始 */
-    HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_1);
-    HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_2);
-    HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_3);
-    HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_4);
+    if (HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_1) != HAL_OK ||
+        HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_2) != HAL_OK ||
+        HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_3) != HAL_OK ||
+        HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_4) != HAL_OK) {
+        foc_init_fail("TIM1 start");
+    }
+}
+
+/* USART2 受信割り込みを有効化する。電流制御ISR(優先度0)より低い優先度にすること */
+static void foc_configure_uart_rx(void)
+{
+    USART2->ICR = (USART_ICR_ORECF | USART_ICR_FECF | USART_ICR_NCF | USART_ICR_PECF);
+    USART2->RQR = USART_RQR_RXFRQ;
+    USART2->CR1 |= USART_CR1_RXNEIE;
+    NVIC_SetPriority(USART2_IRQn, 5);
+    NVIC_EnableIRQ(USART2_IRQn);
 }
 
 /* ============================================================================
@@ -430,6 +480,7 @@ void FOC_Init(void)
     uart_print("FOC init start\r\n");
     foc_refresh_derived_params();
     foc_configure_peripherals();
+    foc_configure_uart_rx();
     uart_print("FOC init OK\r\n");
 
     /* 起動時に自動でキャリブレーションを開始 */
@@ -438,8 +489,9 @@ void FOC_Init(void)
 
 void FOC_StartCalibration(void)
 {
-    __disable_irq();
     foc_refresh_derived_params();
+    __disable_irq();
+    g_foc.calibrated   = 0U;
     g_foc.fault_flags  = FOC_FAULT_NONE;
     g_foc.id_ref       = 0.0f;
     g_foc.iq_ref       = 0.0f;
@@ -451,8 +503,8 @@ void FOC_StartCalibration(void)
     g_foc.sin_max      = 0.0f;
     g_foc.cos_min      = 4095.0f;
     g_foc.cos_max      = 0.0f;
-    g_foc.align_sum_sin = 0.0f;
-    g_foc.align_sum_cos = 0.0f;
+    g_foc.coherence_fwd = 0.0f;
+    g_foc.coherence_bwd = 0.0f;
     g_foc.sweep_quarter_captured = 0U;
     g_foc.omega_e       = 0.0f;
     foc_reset_pi();
@@ -465,6 +517,9 @@ void FOC_SetCurrentRef(float id_ref_a, float iq_ref_a)
 {
     float lim = g_foc_params.current_limit_a;
     if (lim < 0.0f) lim = 0.0f;
+    /* NaN は clampf を素通りするため、ここで 0 A に落とす */
+    if (!isfinite(id_ref_a)) id_ref_a = 0.0f;
+    if (!isfinite(iq_ref_a)) iq_ref_a = 0.0f;
     g_foc.id_ref = clampf(id_ref_a, -lim, lim);
     g_foc.iq_ref = clampf(iq_ref_a, -lim, lim);
 }
@@ -483,13 +538,27 @@ void FOC_Stop(void)
 
 void FOC_EnableCurrentControl(void)
 {
-    if (g_foc.fault_flags != FOC_FAULT_NONE) {
+    /* 原点が未確定のまま閉ループに入ると誤った位相で通電してしまうため拒否する */
+    if (g_foc.fault_flags != FOC_FAULT_NONE || g_foc.calibrated == 0U) {
         return;
     }
     __disable_irq();
     foc_reset_pi();
+    g_foc.angle_lost_ticks = 0U;
     g_foc.state = FOC_STATE_CURRENT_CTRL;
     __enable_irq();
+}
+
+void FOC_OutputsSafeOff(void)
+{
+    if ((RCC->APB2ENR & RCC_APB2ENR_TIM1EN) == 0U) {
+        return;     /* TIM1 初期化前（PWM未出力） */
+    }
+    TIM1->CR1 &= ~TIM_CR1_UDIS;
+    TIM1->CCR1 = 0U;
+    TIM1->CCR2 = 0U;
+    TIM1->CCR3 = 0U;
+    TIM1->EGR  = TIM_EGR_UG;    /* プリロードを即時反映 */
 }
 
 /* ============================================================================
@@ -545,6 +614,20 @@ void FOC_ISR(void)
 
     /* 正規化・補正済みの sin(電気角), cos(電気角) を更新 */
     foc_update_elec_sincos();
+
+    /* 3相全センサを用いた振幅不変クラーク変換（コモンモードドリフト除去）とパーク変換。
+     * 停止中に最後の運転電流が表示され続けないよう、全状態で更新する */
+    float i_alpha = TWO_THIRDS_F * (iu - 0.5f * iv - 0.5f * iw);
+    float i_beta  = INV_SQRT3_F  * (iv - iw);
+    float sin_e   = g_foc.sin_e;
+    float cos_e   = g_foc.cos_e;
+    float id      =  i_alpha * cos_e + i_beta * sin_e;
+    float iq      = -i_alpha * sin_e + i_beta * cos_e;
+
+    g_foc.i_alpha = i_alpha;
+    g_foc.i_beta  = i_beta;
+    g_foc.id      = id;
+    g_foc.iq      = iq;
 
     /* 状態遷移マシン */
     switch (g_foc.state) {
@@ -659,75 +742,119 @@ void FOC_ISR(void)
             float d_ang = wrap_pi(a2 - a1);
             g_foc.sensor_dir = (d_ang >= 0.0f) ? 1.0f : -1.0f;
 
-            /* 電気角0度の原点合わせへ遷移 */
-            g_foc.cal_counter   = 0U;
-            g_foc.align_sum_sin = 0.0f;
-            g_foc.align_sum_cos = 0.0f;
-            g_foc.state         = FOC_STATE_CALIB_ALIGN_ZERO;
+            /* 回転を止めずに、そのまま電気角原点の計測へ遷移 */
+            g_foc.cal_counter    = 0U;
+            g_foc.cal_phase      = 0U;
+            g_foc.cal_travel_rad = 0.0f;
+            g_foc.offset_sum_sin = 0.0f;
+            g_foc.offset_sum_cos = 0.0f;
+            g_foc.ol_angle_rad   = wrap_pi(angle);
+            g_foc.state          = FOC_STATE_CALIB_OFFSET;
         }
         break;
     }
 
-    case FOC_STATE_CALIB_ALIGN_ZERO: {
-        /* d軸（電気角0度）へ電圧を印加してロータを固定 */
-        foc_apply_dq_voltage(g_foc_params.align_voltage_v, 0.0f, 0.0f, 1.0f);
+    case FOC_STATE_CALIB_OFFSET: {
+        /* 電気角原点の計測: 正転1機械周 -> 折り返し -> 逆転1機械周 と回しながら、
+         * 「センサ電気角 - 指令電気角」を平均する。
+         *  - 摩擦によるロータの遅れは正転と逆転で符号が逆になり、平均で打ち消される
+         *  - 極対数倍に拡大されるセンサの歪みも、1機械周の平均で打ち消される
+         * （1点に引き込む方式は、直前の角度が180度ずれているとトルクが出ず失敗する） */
+        uint8_t phase  = g_foc.cal_phase;       /* 0: 正転計測, 1: 折り返し, 2: 逆転計測 */
+        float   d_ang  = g_foc_params.sweep_speed_rad_s * FOC_TS_SEC;
+        float   ol     = wrap_pi(g_foc.ol_angle_rad + ((phase == 0U) ? d_ang : -d_ang));
+        float   sin_ol = sinf(ol);
+        float   cos_ol = cosf(ol);
 
-        uint32_t hold_ticks = g_foc_params.align_hold_ticks;
-        uint32_t avg_n      = g_foc_params.align_avg_samples;
-        if (avg_n > hold_ticks) avg_n = hold_ticks;
+        g_foc.ol_angle_rad    = ol;
+        g_foc.cal_travel_rad += d_ang;
+        foc_apply_dq_voltage(g_foc_params.align_voltage_v, 0.0f, sin_ol, cos_ol);
 
-        uint32_t cnt = g_foc.cal_counter++;
-        if (cnt >= (hold_ticks - avg_n)) {
-            float s = ((float)raw_sin - g_foc.sin_mid) * g_foc.sin_inv_amp;
-            float c = ((float)raw_cos - g_foc.cos_mid) * g_foc.cos_inv_amp;
-            float norm_sq = s * s + c * c;
-            if (norm_sq > 1e-6f) {
-                float inv_n = 1.0f / sqrtf(norm_sq);
-                s *= inv_n;
-                c *= inv_n;
+        if (phase == 1U) {
+            if (g_foc.cal_travel_rad >= TWO_PI_F * g_foc_params.offset_turn_elec_rev) {
+                g_foc.cal_phase      = 2U;
+                g_foc.cal_travel_rad = 0.0f;
             }
-            s *= g_foc.sensor_dir;
-            float sin_e;
-            float cos_e;
-            foc_mechanical_to_electrical_sincos(s, c, &sin_e, &cos_e);
-            g_foc.align_sum_sin += sin_e;
-            g_foc.align_sum_cos += cos_e;
+            break;
         }
 
-        if (cnt + 1U >= hold_ticks) {
-            float off = atan2f(g_foc.align_sum_sin, g_foc.align_sum_cos);
-            g_foc.theta_offset = off;
-            g_foc.sin_offset   = sinf(off);
-            g_foc.cos_offset   = cosf(off);
-            g_foc.prev_sin_e   = 0.0f;
-            g_foc.prev_cos_e   = 1.0f;
-            g_foc.omega_e      = 0.0f;
-
-            foc_reset_pi();
-            foc_set_zero_voltage();
-            g_foc.id_ref = 0.0f;
-            g_foc.iq_ref = 0.0f;
-            g_foc.state  = g_foc_params.auto_start_ctrl ? FOC_STATE_CURRENT_CTRL : FOC_STATE_IDLE;
+        g_foc.offset_sum_sin += g_foc.sin_s * cos_ol - g_foc.cos_s * sin_ol;
+        g_foc.offset_sum_cos += g_foc.cos_s * cos_ol + g_foc.sin_s * sin_ol;
+        g_foc.cal_counter++;
+        if (g_foc.cal_travel_rad < TWO_PI_F * (float)s_elec_cycles_per_rev) {
+            break;
         }
+
+        /* 1機械周ぶん終了: 平均ベクトルの長さ（一致度）は、センサ角が指令に正しく
+         * 追従していれば 1 に近く、極対数の設定違いや脱調があると 0 に近づく */
+        float sum_s = g_foc.offset_sum_sin;
+        float sum_c = g_foc.offset_sum_cos;
+        float mag   = sqrtf(sum_s * sum_s + sum_c * sum_c);
+        float coh   = mag / (float)g_foc.cal_counter;
+        if (phase == 0U) {
+            g_foc.coherence_fwd = coh;
+        } else {
+            g_foc.coherence_bwd = coh;
+        }
+        if (mag < 1.0f || coh < g_foc_params.angle_min_coherence) {
+            foc_enter_fault(FOC_FAULT_ANGLE_MISMATCH);
+            break;
+        }
+        sum_s /= mag;
+        sum_c /= mag;
+
+        if (phase == 0U) {
+            g_foc.offset_fwd_sin = sum_s;
+            g_foc.offset_fwd_cos = sum_c;
+            g_foc.offset_sum_sin = 0.0f;
+            g_foc.offset_sum_cos = 0.0f;
+            g_foc.cal_counter    = 0U;
+            g_foc.cal_travel_rad = 0.0f;
+            g_foc.cal_phase      = 1U;
+            break;
+        }
+
+        /* 正転・逆転の単位ベクトルを合成。長さは 2cos(片側の遅れ角) で、
+         * 1 未満（遅れ60度超）は摩擦に負けて追従できていないとみなす */
+        g_foc.offset_bwd_sin = sum_s;
+        g_foc.offset_bwd_cos = sum_c;
+        sum_s += g_foc.offset_fwd_sin;
+        sum_c += g_foc.offset_fwd_cos;
+        if (sum_s * sum_s + sum_c * sum_c < 1.0f) {
+            foc_enter_fault(FOC_FAULT_ANGLE_MISMATCH);
+            break;
+        }
+
+        float off = atan2f(sum_s, sum_c);
+        g_foc.theta_offset = off;
+        g_foc.sin_offset   = sinf(off);
+        g_foc.cos_offset   = cosf(off);
+        /* 原点が飛んだぶんを速度と誤認しないよう、前回値も新しい原点で作り直す */
+        g_foc.prev_sin_e   = g_foc.sin_s * g_foc.cos_offset - g_foc.cos_s * g_foc.sin_offset;
+        g_foc.prev_cos_e   = g_foc.cos_s * g_foc.cos_offset + g_foc.sin_s * g_foc.sin_offset;
+        g_foc.omega_e      = 0.0f;
+
+        foc_reset_pi();
+        foc_set_zero_voltage();
+        g_foc.id_ref           = 0.0f;
+        g_foc.iq_ref           = 0.0f;
+        g_foc.angle_lost_ticks = 0U;
+        g_foc.calibrated       = 1U;
+        g_foc.state = g_foc_params.auto_start_ctrl ? FOC_STATE_CURRENT_CTRL : FOC_STATE_IDLE;
         break;
     }
 
     case FOC_STATE_CURRENT_CTRL: {
-        /* 3相全センサを用いた振幅不変クラーク変換（コモンモードドリフト除去） */
-        float i_alpha = TWO_THIRDS_F * (iu - 0.5f * iv - 0.5f * iw);
-        float i_beta  = INV_SQRT3_F  * (iv - iw);
-
-        g_foc.i_alpha = i_alpha;
-        g_foc.i_beta  = i_beta;
-
-        /* パーク変換 */
-        float sin_e = g_foc.sin_e;
-        float cos_e = g_foc.cos_e;
-        float id =  i_alpha * cos_e + i_beta * sin_e;
-        float iq = -i_alpha * sin_e + i_beta * cos_e;
-
-        g_foc.id = id;
-        g_foc.iq = iq;
+        /* 角度センサの断線・短絡検出（誤った角度での通電を続けない） */
+        float norm_sq = g_foc.angle_norm_sq;
+        if (norm_sq < ANGLE_NORM_SQ_MIN || norm_sq > ANGLE_NORM_SQ_MAX) {
+            if (++g_foc.angle_lost_ticks >= ANGLE_LOST_TICKS) {
+                foc_enter_fault(FOC_FAULT_ANGLE_LOST);
+                break;
+            }
+        } else {
+            g_foc.angle_lost_ticks = 0U;
+        }
 
         /* PI電流制御（円形電圧飽和時のアンチワインドアップ付き） */
         float err_d = g_foc.id_ref - id;
@@ -747,23 +874,24 @@ void FOC_ISR(void)
         float vd = vd_unsat;
         float vq = vq_unsat;
 
-        if (v_mag_sq <= v_max * v_max) {
-            /* 未飽和時のみ積分を更新 */
-            g_foc.int_d = int_d_next;
-            g_foc.int_q = int_q_next;
-        } else {
-            /* 飽和時は積分更新を止めて電圧ベクトルを v_max に制限 */
+        if (v_mag_sq > v_max * v_max) {
+            /* 電圧ベクトルを v_max に制限し、削った電圧を積分器へ戻す（逆算方式）。
+             * 飽和中に積分を止めるだけだと、積分値が v_max の外に残ったまま固まり、
+             * 指令と逆向きの電流が流れ続けることがある */
             float inv_mag = v_max / sqrtf(v_mag_sq);
             vd = vd_unsat * inv_mag;
             vq = vq_unsat * inv_mag;
-            g_foc.int_d = clampf(g_foc.int_d, -v_max, v_max);
-            g_foc.int_q = clampf(g_foc.int_q, -v_max, v_max);
+            float k_aw = (kp > 1e-6f) ? clampf(ki_ts / kp, 0.0f, 1.0f) : 1.0f;
+            int_d_next += k_aw * (vd - vd_unsat);
+            int_q_next += k_aw * (vq - vq_unsat);
         }
+        g_foc.int_d = int_d_next;
+        g_foc.int_q = int_q_next;
 
         /* 逆パーク変換はPWM反映遅れ・センサ遅れを補償するため角度を ωe*τ だけ進める */
-        float d_ang = clampf(g_foc.omega_e * g_foc_params.angle_delay_comp_s, -0.8f, 0.8f);
+        float d_ang = clampf(g_foc.omega_e * g_foc_params.angle_delay_comp_s, -1.2f, 1.2f);
         float d2    = d_ang * d_ang;
-        /* 高速テイラー近似（±45度以内で誤差 0.003度以下） */
+        /* 高速テイラー近似（±1.2 rad 以内で誤差 0.3度以下） */
         float sd    = d_ang * (1.0f - d2 * (0.16666667f - d2 * 0.00833333f));
         float cd    = 1.0f - d2 * (0.5f - d2 * 0.04166667f);
         float sin_v = sin_e * cd + cos_e * sd;
@@ -771,6 +899,11 @@ void FOC_ISR(void)
 
         /* 逆パーク変換＋SVPWM出力 */
         foc_apply_dq_voltage(vd, vq, sin_v, cos_v);
+
+        /* アップカウント中 = 谷(CNT=0)の更新に間に合わず、反映が半周期遅れている */
+        if ((TIM1->CR1 & TIM_CR1_DIR) == 0U) {
+            g_foc.pwm_late_count++;
+        }
         break;
     }
 
@@ -790,44 +923,65 @@ void FOC_ISR(void)
  *  バックグラウンド処理: 運転・停止コマンド受信 と 状態ログ出力（USART2）
  * ============================================================================ */
 
-/* 受信レジスタをノンブロッキングで吸い上げ（OREオーバーランも自動復帰）
- * ここではバッファ格納のみ行い、コマンド実行は FOC_BackgroundTask() に任せる（再入防止） */
-static void uart_poll_rx(void)
+/* USART2 受信割り込み本体: リングバッファへ格納するだけ。
+ * snprintf やログ送信の最中でも取りこぼさないよう割り込みで受ける
+ * （38400 bps では 260 us 以内に読まないと次の文字に上書きされる） */
+void FOC_UART_ISR(void)
 {
     uint32_t isr = USART2->ISR;
-    if (isr & (USART_ISR_ORE | USART_ISR_FE | USART_ISR_NE | USART_ISR_PE)) {
+    if ((isr & (USART_ISR_ORE | USART_ISR_FE | USART_ISR_NE | USART_ISR_PE)) != 0U) {
         USART2->ICR = (USART_ICR_ORECF | USART_ICR_FECF | USART_ICR_NCF | USART_ICR_PECF);
+        s_ring_error = 1U;
     }
-    while ((USART2->ISR & USART_ISR_RXNE) != 0U) {
-        char ch = (char)(USART2->RDR & 0xFFU);
-        if (s_rx_line_ready != 0U) {
-            continue;
-        }
-        s_rx_last_ms = HAL_GetTick();
-        if (ch == '\r' || ch == '\n') {
-            if (s_rx_len > 0U) {
-                s_rx_buf[s_rx_len] = '\0';
-                s_rx_line_ready = 1U;
-            }
-        } else if (s_rx_len < (UART_RX_BUF_SIZE - 1U)) {
-            s_rx_buf[s_rx_len++] = ch;
+    if ((isr & USART_ISR_RXNE) != 0U) {
+        uint8_t  ch   = (uint8_t)(USART2->RDR & 0xFFU);
+        uint32_t head = s_ring_head;
+        uint32_t next = (head + 1U) & (UART_RING_SIZE - 1U);
+        if (next == s_ring_tail) {
+            s_ring_error = 1U;      /* バッファ満杯: この文字は失われる */
+        } else {
+            s_ring[head] = ch;
+            s_ring_head  = next;
         }
     }
 }
 
-/* 送信中も受信をポーリングすることで、テレメトリ出力中のコマンド取りこぼしを防ぐ */
+/* リングバッファから1行ぶんを組み立てる（次の行はリングに残しておく） */
+static void uart_assemble_line(void)
+{
+    if (s_ring_error != 0U) {
+        s_ring_error  = 0U;
+        s_rx_line_bad = 1U;
+        s_rx_last_ms  = HAL_GetTick();
+    }
+    while (s_rx_line_ready == 0U && s_ring_tail != s_ring_head) {
+        uint32_t tail = s_ring_tail;
+        char ch = (char)s_ring[tail];
+        s_ring_tail  = (tail + 1U) & (UART_RING_SIZE - 1U);
+        s_rx_last_ms = HAL_GetTick();
+
+        if (ch == '\r' || ch == '\n') {
+            if (s_rx_len > 0U || s_rx_line_bad != 0U) {
+                s_rx_line_ready = 1U;
+            }
+        } else if (s_rx_len < (UART_RX_BUF_SIZE - 1U)) {
+            s_rx_buf[s_rx_len++] = ch;
+        } else {
+            s_rx_line_bad = 1U;     /* 長すぎる行を途中で切って実行しない */
+        }
+    }
+}
+
 static void uart_print(const char *msg)
 {
     uint32_t start_ms = HAL_GetTick();
     while (*msg != '\0') {
         while ((USART2->ISR & USART_ISR_TXE) == 0U) {
-            uart_poll_rx();
             if ((HAL_GetTick() - start_ms) > 100U) {
                 return;
             }
         }
         USART2->TDR = (uint8_t)(*msg++);
-        uart_poll_rx();
     }
 }
 
@@ -837,29 +991,51 @@ static const char *state_name(foc_state_t st)
     case FOC_STATE_IDLE:              return "IDLE";
     case FOC_STATE_CALIB_CURRENT:     return "CAL_CURR";
     case FOC_STATE_CALIB_ANGLE_SWEEP: return "CAL_SWEEP";
-    case FOC_STATE_CALIB_ALIGN_ZERO:  return "CAL_ALIGN";
+    case FOC_STATE_CALIB_OFFSET:      return "CAL_OFFSET";
     case FOC_STATE_CURRENT_CTRL:      return "RUN";
     case FOC_STATE_FAULT:             return "FAULT";
     default:                          return "?";
     }
 }
 
+/* 運転コマンドを受け付けられない理由を返す */
+static void print_ng_state(void)
+{
+    char out[64];
+    snprintf(out, sizeof(out), "NG state=%s cal=%u\r\n",
+             state_name(g_foc.state), (unsigned int)g_foc.calibrated);
+    uart_print(out);
+}
+
 /**
   * @brief  最小限の運転・停止コマンドを処理する
   *           i <A> : 指定電流[A]で回す（例: "i 2", "i -2", "i 0"）
-  *           s     : 止める（IDLE・全相50% Duty）
+  *           s     : 止める（IDLE・全相50% Duty）。異常ラッチも解除する
+  *           c     : 再キャリブレーション（IDLE / FAULT のときのみ）
   */
 static void process_cli_line(char *line)
 {
     char out[64];
-    char cmd = line[0];
 
-    switch (cmd) {
+    switch (line[0]) {
     case 'i':
     case 'I': {
-        float iq = strtof(&line[1], NULL);
+        char *end = NULL;
+        float iq = strtof(&line[1], &end);
+        bool  ok = (end != &line[1]) && isfinite(iq);
+        while (*end == ' ' || *end == '\t') {
+            end++;
+        }
+        if (!ok || *end != '\0') {
+            uart_print("NG: i <A>\r\n");
+            break;
+        }
         if (g_foc.state == FOC_STATE_IDLE) {
             FOC_EnableCurrentControl();
+        }
+        if (g_foc.state != FOC_STATE_CURRENT_CTRL) {
+            print_ng_state();
+            break;
         }
         FOC_SetCurrentRef(0.0f, iq);
         snprintf(out, sizeof(out), "OK Iq_ref=%ldmA\r\n", (long)(g_foc.iq_ref * 1000.0f));
@@ -872,8 +1048,18 @@ static void process_cli_line(char *line)
         uart_print("OK STOP\r\n");
         break;
 
+    case 'c':
+    case 'C':
+        if (g_foc.state != FOC_STATE_IDLE && g_foc.state != FOC_STATE_FAULT) {
+            print_ng_state();
+            break;
+        }
+        FOC_StartCalibration();
+        uart_print("OK CAL\r\n");
+        break;
+
     default:
-        uart_print("Cmd: i <A> | s\r\n");
+        uart_print("Cmd: i <A> | s | c\r\n");
         break;
     }
 }
@@ -883,28 +1069,41 @@ void FOC_BackgroundTask(void)
     /* Live Expressions 等で g_foc_params を変更した場合も反映させる */
     foc_refresh_derived_params();
 
-    /* UART受信をポーリング */
-    uart_poll_rx();
+    /* 受信済みの文字から1行を組み立てる */
+    uart_assemble_line();
 
     /* 改行受信時、または改行なし送信の無通信タイムアウトでコマンドを実行 */
     uint32_t now = HAL_GetTick();
     if (s_rx_line_ready != 0U ||
-        (s_rx_len > 0U && (now - s_rx_last_ms) >= UART_CMD_TIMEOUT_MS)) {
+        ((s_rx_len > 0U || s_rx_line_bad != 0U) && (now - s_rx_last_ms) >= UART_CMD_TIMEOUT_MS)) {
+        bool bad = (s_rx_line_bad != 0U);
         s_rx_buf[s_rx_len] = '\0';
         s_rx_line_ready = 0U;
+        s_rx_line_bad = 0U;
         s_rx_len = 0U;
-        process_cli_line(s_rx_buf);
+        if (bad) {
+            /* 文字が欠けた行は実行しない（"i 0.5" が "i 05" = 5 A に化けるのを防ぐ） */
+            uart_print("NG RX error\r\n");
+        } else {
+            process_cli_line(s_rx_buf);
+        }
     }
 
     /* 表示用の電気角をバックグラウンドで計算（ISR負荷を抑える） */
     g_foc.theta_e = atan2f(g_foc.sin_e, g_foc.cos_e);
 
     /* キャリブレーション完了直後に結果を1行だけ表示 */
-    static foc_state_t s_prev_state = FOC_STATE_IDLE;
-    if (s_prev_state == FOC_STATE_CALIB_ALIGN_ZERO && g_foc.state == FOC_STATE_CURRENT_CTRL) {
-        char cmsg[140];
+    static uint8_t s_prev_calibrated = 0U;
+    uint8_t calibrated = g_foc.calibrated;
+    if (calibrated != 0U && s_prev_calibrated == 0U) {
+        /* lag: 摩擦によるロータの遅れ（正転と逆転の原点差の半分）[電気角度] */
+        float lag = 0.5f * atan2f(g_foc.offset_bwd_sin * g_foc.offset_fwd_cos
+                                  - g_foc.offset_bwd_cos * g_foc.offset_fwd_sin,
+                                  g_foc.offset_bwd_cos * g_foc.offset_fwd_cos
+                                  + g_foc.offset_bwd_sin * g_foc.offset_fwd_sin);
+        char cmsg[160];
         snprintf(cmsg, sizeof(cmsg),
-                 "CAL OK off=%u/%u/%u sin=%u..%u cos=%u..%u dir=%+d off_deg=%d\r\n",
+                 "CAL OK off=%u/%u/%u sin=%u..%u cos=%u..%u dir=%+d off_deg=%d lag=%d coh=%u/%u%%\r\n",
                  (unsigned int)g_foc.curr_off_u,
                  (unsigned int)g_foc.curr_off_v,
                  (unsigned int)g_foc.curr_off_w,
@@ -913,10 +1112,13 @@ void FOC_BackgroundTask(void)
                  (unsigned int)g_foc.cos_min,
                  (unsigned int)g_foc.cos_max,
                  (int)g_foc.sensor_dir,
-                 (int)(g_foc.theta_offset * (180.0f / PI_F)));
+                 (int)(g_foc.theta_offset * (180.0f / PI_F)),
+                 (int)(lag * (180.0f / PI_F)),
+                 (unsigned int)(g_foc.coherence_fwd * 100.0f),
+                 (unsigned int)(g_foc.coherence_bwd * 100.0f));
         uart_print(cmsg);
     }
-    s_prev_state = g_foc.state;
+    s_prev_calibrated = calibrated;
 
     /* 定期テレメトリ出力（telemetry_period_ms == 0 なら停止） */
     uint32_t period_ms = g_foc_params.telemetry_period_ms;
@@ -926,7 +1128,7 @@ void FOC_BackgroundTask(void)
         if (g_foc.state == FOC_STATE_FAULT) {
             /* 異常中は流れて見逃さないよう、毎回スナップショットを表示する */
             snprintf(msg, sizeof(msg),
-                     "[FAULT f=%lu prev=%s] I=%ld/%ld/%ldmA raw=%u/%u/%u off=%u/%u/%u sin=%u..%u cos=%u..%u\r\n",
+                     "[FAULT f=%lu prev=%s] I=%ld/%ld/%ldmA raw=%u/%u/%u off=%u/%u/%u sin=%u..%u cos=%u..%u coh=%u/%u%%\r\n",
                      (unsigned long)g_foc.fault_flags,
                      state_name(g_foc.fault_prev_state),
                      (long)(g_foc.fault_iu * 1000.0f),
@@ -941,7 +1143,9 @@ void FOC_BackgroundTask(void)
                      (unsigned int)g_foc.sin_min,
                      (unsigned int)g_foc.sin_max,
                      (unsigned int)g_foc.cos_min,
-                     (unsigned int)g_foc.cos_max);
+                     (unsigned int)g_foc.cos_max,
+                     (unsigned int)(g_foc.coherence_fwd * 100.0f),
+                     (unsigned int)(g_foc.coherence_bwd * 100.0f));
         } else {
             static uint32_t s_prev_isr_cnt = 0U;
             static uint32_t s_prev_tick_ms = 0U;
@@ -953,7 +1157,7 @@ void FOC_BackgroundTask(void)
 
             int deg = (int)(g_foc.theta_e * (180.0f / PI_F));
             snprintf(msg, sizeof(msg),
-                     "[%s] Iq=%ld/%ld Id=%ld/%ld Vq=%ld Vd=%ld w=%ld ang=%d us=%lu hz=%lu\r\n",
+                     "[%s] Iq=%ld/%ld Id=%ld/%ld Vq=%ld Vd=%ld w=%ld ang=%d us=%lu hz=%lu late=%lu\r\n",
                      state_name(g_foc.state),
                      (long)(g_foc.iq * 1000.0f), (long)(g_foc.iq_ref * 1000.0f),
                      (long)(g_foc.id * 1000.0f), (long)(g_foc.id_ref * 1000.0f),
@@ -962,7 +1166,8 @@ void FOC_BackgroundTask(void)
                      (long)g_foc.omega_e,
                      deg,
                      (unsigned long)isr_us,
-                     (unsigned long)isr_hz);
+                     (unsigned long)isr_hz,
+                     (unsigned long)g_foc.pwm_late_count);
         }
         uart_print(msg);
     }
